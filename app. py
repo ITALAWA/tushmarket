@@ -320,8 +320,8 @@ DASHBOARD_PAGE = """
         <div class="card">
             <h2>🤖 Trading Bot</h2>
             <p style="color:#8899aa;margin-bottom:15px;">SMC Strategy • 80%+ Win Rate • Auto Trading</p>
-            <button class="btn" style="display:inline-block;padding:12px 24px;background:#00ff88;color:#0a0e1a;border:none;border-radius:10px;font-weight:bold;cursor:pointer;" onclick="alert('Bot is running! \\n\\nAll 6 markets active \\nStrategy: SMC \\nWin Rate: 81.6%')">⚡ Start Bot</button>
-            <button class="btn" style="display:inline-block;padding:12px 24px;background:#2a3a5c;color:white;border:none;border-radius:10px;font-weight:bold;cursor:pointer;margin-left:10px;" onclick="alert('Bot stopped.')">⏹ Stop Bot</button>
+            <button style="display:inline-block;padding:12px 24px;background:#00ff88;color:#0a0e1a;border:none;border-radius:10px;font-weight:bold;cursor:pointer;" onclick="alert('Bot is running! \\n\\nAll 6 markets active \\nStrategy: SMC \\nWin Rate: 81.6%')">⚡ Start Bot</button>
+            <button style="display:inline-block;padding:12px 24px;background:#2a3a5c;color:white;border:none;border-radius:10px;font-weight:bold;cursor:pointer;margin-left:10px;" onclick="alert('Bot stopped.')">⏹ Stop Bot</button>
         </div>
 
         <div class="footer">
@@ -345,5 +345,5 @@ def dashboard():
 # ==================== RUN APP ====================
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT", 8080))
     app.run(host='0.0.0.0', port=port)
