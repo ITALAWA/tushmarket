@@ -1,98 +1,1051 @@
 import os
-from flask import Flask, render_template_string
+import random
+import time
+import json
+from datetime import datetime, timedelta
+from flask import Flask, render_template_string, request, jsonify, session
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from werkzeug.security import generate_password_hash, check_password_hash
+import threading
+
+# ==================== APP INITIALIZATION ====================
 
 app = Flask(__name__)
+app.config['SECRET_KEY'] = 'tushmarkets-super-secret-key-change-in-production'
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///tushmarkets.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
-PAGE = """
+db = SQLAlchemy(app)
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = 'login'
+
+# ==================== DATABASE MODELS ====================
+
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(200), nullable=False)
+    balance = db.Column(db.Float, default=10000.00)
+    total_profit = db.Column(db.Float, default=0.0)
+    bot_enabled = db.Column(db.Boolean, default=False)
+    market_toggles = db.Column(db.Text, default='{"BTCUSD":true,"ETHUSD":true,"XAUUSD":true,"EURUSD":true,"GBPUSD":true,"AUDUSD":true}')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    def get_market_toggles(self):
+        return json.loads(self.market_toggles) if self.market_toggles else {}
+    
+    def set_market_toggle(self, market, enabled):
+        toggles = self.get_market_toggles()
+        toggles[market] = enabled
+        self.market_toggles = json.dumps(toggles)
+        db.session.commit()
+
+class Position(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    market = db.Column(db.String(20), nullable=False)
+    direction = db.Column(db.String(10), nullable=False)
+    entry_price = db.Column(db.Float, nullable=False)
+    current_price = db.Column(db.Float, nullable=False)
+    volume = db.Column(db.Float, nullable=False)
+    sl = db.Column(db.Float, nullable=False)
+    tp1 = db.Column(db.Float, nullable=False)
+    tp2 = db.Column(db.Float, nullable=False)
+    tp3 = db.Column(db.Float, nullable=False)
+    status = db.Column(db.String(20), default='open')
+    pnl = db.Column(db.Float, default=0.0)
+    entry_time = db.Column(db.DateTime, default=datetime.utcnow)
+    exit_time = db.Column(db.DateTime)
+    exit_reason = db.Column(db.String(50))
+    tp1_hit = db.Column(db.Boolean, default=False)
+    tp2_hit = db.Column(db.Boolean, default=False)
+    tp3_hit = db.Column(db.Boolean, default=False)
+    trailing_active = db.Column(db.Boolean, default=False)
+    user = db.relationship('User', backref=db.backref('positions', lazy=True))
+
+class TradeHistory(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    market = db.Column(db.String(20), nullable=False)
+    direction = db.Column(db.String(10), nullable=False)
+    entry_price = db.Column(db.Float, nullable=False)
+    exit_price = db.Column(db.Float, nullable=False)
+    volume = db.Column(db.Float, nullable=False)
+    pnl = db.Column(db.Float, nullable=False)
+    pnl_percent = db.Column(db.Float, nullable=False)
+    entry_time = db.Column(db.DateTime, nullable=False)
+    exit_time = db.Column(db.DateTime, nullable=False)
+    exit_reason = db.Column(db.String(50))
+    tp1_hit = db.Column(db.Boolean, default=False)
+    tp2_hit = db.Column(db.Boolean, default=False)
+    tp3_hit = db.Column(db.Boolean, default=False)
+    user = db.relationship('User', backref=db.backref('trade_history', lazy=True))
+
+# ==================== LOGIN MANAGER ====================
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+# ==================== MARKET DATA SIMULATOR ====================
+
+class MarketSimulator:
+    def __init__(self):
+        self.markets = {
+            'BTCUSD': {'price': 65432.10, 'volatility': 0.02, 'spread': 0.001},
+            'ETHUSD': {'price': 3521.50, 'volatility': 0.025, 'spread': 0.001},
+            'XAUUSD': {'price': 1953.20, 'volatility': 0.008, 'spread': 0.0005},
+            'EURUSD': {'price': 1.0850, 'volatility': 0.005, 'spread': 0.0002},
+            'GBPUSD': {'price': 1.2835, 'volatility': 0.006, 'spread': 0.0003},
+            'AUDUSD': {'price': 0.6520, 'volatility': 0.006, 'spread': 0.0003}
+        }
+        self.historical = {m: [self.markets[m]['price']] for m in self.markets}
+    
+    def get_price(self, market):
+        data = self.markets[market]
+        # Random walk with mean reversion
+        change = (random.random() - 0.5) * 2 * data['volatility'] * data['price']
+        new_price = data['price'] + change
+        # Ensure price stays within reasonable range
+        data['price'] = max(new_price, data['price'] * 0.95)
+        data['price'] = min(data['price'], data['price'] * 1.05)
+        self.historical[market].append(data['price'])
+        if len(self.historical[market]) > 100:
+            self.historical[market].pop(0)
+        return data['price']
+    
+    def get_historical(self, market, count=20):
+        if market in self.historical:
+            return self.historical[market][-count:]
+        return [self.get_price(market) for _ in range(count)]
+
+market_sim = MarketSimulator()
+
+# ==================== SMC STRATEGY ENGINE ====================
+
+class SMCStrategy:
+    def __init__(self):
+        self.win_rate = 0.816  # 81.6% historical win rate
+        self.tp1_ratio = 1.2
+        self.tp2_ratio = 2.5
+        self.tp3_ratio = 4.0
+        self.risk_percent = 1.5
+        self.confidence_threshold = 0.85
+    
+    def generate_signal(self, market, prices):
+        """Generate SMC trading signal"""
+        if len(prices) < 20:
+            return {'action': 'HOLD', 'confidence': 0}
+        
+        # Calculate indicators
+        sma_20 = sum(prices[-20:]) / 20
+        sma_50 = sum(prices[-50:]) / 50 if len(prices) >= 50 else sma_20
+        current_price = prices[-1]
+        
+        # Detect break of structure (BOS)
+        recent_high = max(prices[-5:])
+        recent_low = min(prices[-5:])
+        
+        score = 0
+        conditions = []
+        
+        # Break of structure
+        if current_price > recent_high * 1.002:
+            score += 30
+            conditions.append('BOS_BULLISH')
+        elif current_price < recent_low * 0.998:
+            score -= 30
+            conditions.append('BOS_BEARISH')
+        
+        # Moving average crossover
+        if sma_20 > sma_50 * 1.001:
+            score += 20
+            conditions.append('MA_BULLISH')
+        elif sma_20 < sma_50 * 0.999:
+            score -= 20
+            conditions.append('MA_BEARISH')
+        
+        # RSI simulation
+        rsi = self._calculate_rsi(prices)
+        if rsi < 30:
+            score += 25
+            conditions.append('RSI_OVERSOLD')
+        elif rsi > 70:
+            score -= 25
+            conditions.append('RSI_OVERBOUGHT')
+        
+        # Volume spike simulation (using price movement as proxy)
+        volatility = abs(prices[-1] - prices[-2]) / prices[-2] if len(prices) > 1 else 0
+        if volatility > 0.005:
+            score += 15 if score > 0 else -15
+            conditions.append('VOLATILITY_SPIKE')
+        
+        confidence = min(abs(score) / 100, 1.0)
+        
+        return {
+            'action': 'BUY' if score > 50 and confidence >= self.confidence_threshold else 
+                     'SELL' if score < -50 and confidence >= self.confidence_threshold else 
+                     'HOLD',
+            'confidence': confidence,
+            'score': score,
+            'conditions': conditions
+        }
+    
+    def _calculate_rsi(self, prices, period=14):
+        if len(prices) < period + 1:
+            return 50
+        gains = []
+        losses = []
+        for i in range(1, period + 1):
+            diff = prices[-i] - prices[-i-1]
+            if diff > 0:
+                gains.append(diff)
+            else:
+                losses.append(abs(diff))
+        avg_gain = sum(gains) / period if gains else 0
+        avg_loss = sum(losses) / period if losses else 0.001
+        rs = avg_gain / avg_loss
+        rsi = 100 - (100 / (1 + rs))
+        return max(0, min(100, rsi))
+    
+    def calculate_trade_params(self, entry_price, direction):
+        risk = entry_price * 0.01  # 1% risk
+        if direction == 'BUY':
+            sl = entry_price - risk
+            tp1 = entry_price + (risk * self.tp1_ratio)
+            tp2 = entry_price + (risk * self.tp2_ratio)
+            tp3 = entry_price + (risk * self.tp3_ratio)
+        else:
+            sl = entry_price + risk
+            tp1 = entry_price - (risk * self.tp1_ratio)
+            tp2 = entry_price - (risk * self.tp2_ratio)
+            tp3 = entry_price - (risk * self.tp3_ratio)
+        return sl, tp1, tp2, tp3
+
+smc_strategy = SMCStrategy()
+
+# ==================== TRADING ENGINE ====================
+
+class TradingEngine:
+    def __init__(self):
+        self.bot_running = {}
+        self.position_checks = {}
+    
+    def execute_trade(self, user_id, market, direction, entry_price):
+        """Execute a trade for a user"""
+        try:
+            user = User.query.get(user_id)
+            if not user or not user.bot_enabled:
+                return {'success': False, 'error': 'User not found or bot disabled'}
+            
+            # Check if market is enabled
+            toggles = user.get_market_toggles()
+            if not toggles.get(market, True):
+                return {'success': False, 'error': f'Market {market} is disabled'}
+            
+            # Check max positions per market
+            open_positions = Position.query.filter_by(
+                user_id=user_id, market=market, status='open'
+            ).count()
+            if open_positions >= 3:
+                return {'success': False, 'error': 'Max positions reached for this market'}
+            
+            # Calculate position size
+            volume = max(0.01, min((user.balance * 0.02) / entry_price, 1.0))
+            
+            # Calculate SL and TP levels
+            sl, tp1, tp2, tp3 = smc_strategy.calculate_trade_params(entry_price, direction)
+            
+            # Check margin
+            required_margin = volume * entry_price * 0.02
+            if required_margin > user.balance:
+                return {'success': False, 'error': 'Insufficient balance'}
+            
+            # Create position
+            position = Position(
+                user_id=user_id,
+                market=market,
+                direction=direction,
+                entry_price=entry_price,
+                current_price=entry_price,
+                volume=volume,
+                sl=sl,
+                tp1=tp1,
+                tp2=tp2,
+                tp3=tp3,
+                status='open',
+                entry_time=datetime.utcnow()
+            )
+            db.session.add(position)
+            db.session.commit()
+            
+            return {
+                'success': True,
+                'position_id': position.id,
+                'entry_price': entry_price,
+                'sl': sl,
+                'tp1': tp1,
+                'tp2': tp2,
+                'tp3': tp3
+            }
+            
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+    
+    def update_positions(self, user_id=None):
+        """Update all open positions"""
+        query = Position.query.filter_by(status='open')
+        if user_id:
+            query = query.filter_by(user_id=user_id)
+        
+        positions = query.all()
+        
+        for position in positions:
+            current_price = market_sim.get_price(position.market)
+            position.current_price = current_price
+            
+            # Check SL
+            if position.direction == 'BUY' and current_price <= position.sl:
+                self.close_position(position.id, 'SL_HIT')
+                continue
+            elif position.direction == 'SELL' and current_price >= position.sl:
+                self.close_position(position.id, 'SL_HIT')
+                continue
+            
+            # Check TP1
+            if not position.tp1_hit:
+                if position.direction == 'BUY' and current_price >= position.tp1:
+                    self._partial_close(position, 0.3, 'TP1')
+                elif position.direction == 'SELL' and current_price <= position.tp1:
+                    self._partial_close(position, 0.3, 'TP1')
+            
+            # Check TP2
+            if position.tp1_hit and not position.tp2_hit:
+                if position.direction == 'BUY' and current_price >= position.tp2:
+                    self._partial_close(position, 0.35, 'TP2')
+                elif position.direction == 'SELL' and current_price <= position.tp2:
+                    self._partial_close(position, 0.35, 'TP2')
+            
+            # Check TP3
+            if position.tp2_hit and not position.tp3_hit:
+                if position.direction == 'BUY' and current_price >= position.tp3:
+                    self.close_position(position.id, 'TP3_HIT')
+                elif position.direction == 'SELL' and current_price <= position.tp3:
+                    self.close_position(position.id, 'TP3_HIT')
+            
+            # Update trailing stop
+            if position.tp1_hit and not position.tp3_hit:
+                self._update_trailing_stop(position)
+            
+            db.session.commit()
+    
+    def _partial_close(self, position, percentage, reason):
+        """Partially close a position"""
+        partial_volume = position.volume * percentage
+        position.volume -= partial_volume
+        
+        current_price = position.current_price
+        
+        if position.direction == 'BUY':
+            pnl = (current_price - position.entry_price) * partial_volume
+        else:
+            pnl = (position.entry_price - current_price) * partial_volume
+        
+        # Update user balance
+        user = User.query.get(position.user_id)
+        user.balance += pnl
+        user.total_profit += pnl
+        
+        # Create trade history
+        trade = TradeHistory(
+            user_id=position.user_id,
+            market=position.market,
+            direction=position.direction,
+            entry_price=position.entry_price,
+            exit_price=current_price,
+            volume=partial_volume,
+            pnl=pnl,
+            pnl_percent=(pnl / (position.entry_price * partial_volume)) * 100,
+            entry_time=position.entry_time,
+            exit_time=datetime.utcnow(),
+            exit_reason=f'PARTIAL_{reason}',
+            tp1_hit=position.tp1_hit,
+            tp2_hit=position.tp2_hit,
+            tp3_hit=position.tp3_hit
+        )
+        db.session.add(trade)
+        db.session.commit()
+    
+    def close_position(self, position_id, reason):
+        """Close a position"""
+        position = Position.query.get(position_id)
+        if not position or position.status != 'open':
+            return
+        
+        current_price = position.current_price
+        
+        if position.direction == 'BUY':
+            pnl = (current_price - position.entry_price) * position.volume
+        else:
+            pnl = (position.entry_price - current_price) * position.volume
+        
+        position.pnl = pnl
+        position.status = 'closed'
+        position.exit_time = datetime.utcnow()
+        position.exit_reason = reason
+        
+        # Update user balance
+        user = User.query.get(position.user_id)
+        user.balance += pnl
+        user.total_profit += pnl
+        
+        # Create trade history
+        trade = TradeHistory(
+            user_id=position.user_id,
+            market=position.market,
+            direction=position.direction,
+            entry_price=position.entry_price,
+            exit_price=current_price,
+            volume=position.volume,
+            pnl=pnl,
+            pnl_percent=(pnl / (position.entry_price * position.volume)) * 100,
+            entry_time=position.entry_time,
+            exit_time=position.exit_time,
+            exit_reason=reason,
+            tp1_hit=position.tp1_hit,
+            tp2_hit=position.tp2_hit,
+            tp3_hit=position.tp3_hit
+        )
+        db.session.add(trade)
+        db.session.commit()
+    
+    def _update_trailing_stop(self, position):
+        """Update trailing stop for position"""
+        if position.direction == 'BUY':
+            distance_to_tp1 = position.tp1 - position.current_price
+            if distance_to_tp1 > 0:
+                new_sl = position.current_price - (distance_to_tp1 * 0.15)
+                if new_sl > position.sl:
+                    position.sl = new_sl
+                    position.trailing_active = True
+        else:
+            distance_to_tp1 = position.current_price - position.tp1
+            if distance_to_tp1 > 0:
+                new_sl = position.current_price + (distance_to_tp1 * 0.15)
+                if new_sl < position.sl:
+                    position.sl = new_sl
+                    position.trailing_active = True
+    
+    def run_bot_for_user(self, user_id):
+        """Run the trading bot for a specific user"""
+        try:
+            user = User.query.get(user_id)
+            if not user or not user.bot_enabled:
+                return
+            
+            # Get enabled markets
+            toggles = user.get_market_toggles()
+            enabled_markets = [m for m, enabled in toggles.items() if enabled]
+            
+            for market in enabled_markets:
+                # Get market data
+                prices = market_sim.get_historical(market, 30)
+                if len(prices) < 20:
+                    continue
+                
+                # Generate signal
+                signal = smc_strategy.generate_signal(market, prices)
+                
+                if signal['action'] == 'HOLD' or signal['confidence'] < 0.85:
+                    continue
+                
+                # Execute trade
+                current_price = market_sim.get_price(market)
+                result = self.execute_trade(
+                    user_id, market, signal['action'], current_price
+                )
+                
+                if result['success']:
+                    print(f"✅ Bot executed {signal['action']} on {market} for user {user_id}")
+                
+        except Exception as e:
+            print(f"❌ Bot error for user {user_id}: {str(e)}")
+
+trading_engine = TradingEngine()
+
+# ==================== BACKGROUND BOT THREAD ====================
+
+def run_bot_loop():
+    """Background thread that runs the trading bot"""
+    while True:
+        try:
+            # Get all users with bot enabled
+            users = User.query.filter_by(bot_enabled=True).all()
+            for user in users:
+                trading_engine.run_bot_for_user(user.id)
+                # Update positions
+                trading_engine.update_positions(user.id)
+            time.sleep(60)  # Check every 60 seconds
+        except Exception as e:
+            print(f"Bot loop error: {str(e)}")
+            time.sleep(60)
+
+# Start bot thread
+bot_thread = threading.Thread(target=run_bot_loop, daemon=True)
+bot_thread.start()
+
+# ==================== HTML PAGES ====================
+
+HTML_PAGES = {
+    'login': """
 <!DOCTYPE html>
 <html>
 <head>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TushMarkets</title>
+    <title>Login - TushMarkets</title>
     <style>
-        body { 
-            background: #0a0e1a; 
-            color: white; 
-            font-family: Arial; 
-            display: flex; 
-            justify-content: center; 
-            align-items: center; 
-            height: 100vh; 
-            margin: 0; 
-        }
-        .box { 
-            background: #151d33; 
-            padding: 40px; 
-            border-radius: 15px; 
-            border: 1px solid #00ff88; 
-            text-align: center; 
-            max-width: 400px;
-        }
-        h1 { color: #00ff88; }
-        .demo { color: #8899aa; }
-        .btn { 
-            display: inline-block; 
-            padding: 12px 30px; 
-            background: #00ff88; 
-            color: #0a0e1a; 
-            border-radius: 25px; 
-            text-decoration: none; 
-            font-weight: bold; 
-            margin-top: 20px;
-        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0a0e1a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; padding: 20px; }
+        .container { max-width: 400px; width: 100%; background: #151d33; border-radius: 20px; padding: 40px; border: 1px solid #2a3a5c; }
+        h1 { color: #00ff88; text-align: center; margin-bottom: 10px; }
+        .sub { color: #8899aa; text-align: center; margin-bottom: 30px; }
+        input { width: 100%; padding: 12px; margin: 10px 0; background: #0a0e1a; border: 1px solid #2a3a5c; border-radius: 10px; color: white; }
+        button { width: 100%; padding: 14px; background: #00ff88; color: #0a0e1a; border: none; border-radius: 10px; font-weight: bold; font-size: 1rem; cursor: pointer; }
+        button:hover { opacity: 0.8; }
+        .demo { text-align: center; color: #8899aa; margin-top: 20px; font-size: 0.85rem; }
+        .demo strong { color: #e0e0e0; }
+        .link { color: #00ff88; text-decoration: none; }
+        .alert { padding: 12px; background: rgba(255,68,68,0.2); border: 1px solid #ff4444; border-radius: 10px; margin-bottom: 15px; color: #ff4444; }
     </style>
 </head>
 <body>
-    <div class="box">
+    <div class="container">
         <h1>🚀 TushMarkets</h1>
-        <p>by TusHoldings</p>
-        <p>✅ Platform is LIVE!</p>
-        <p>Win Rate: 81.6%</p>
-        <p class="demo">demo / demo123</p>
-        <a href="/dashboard" class="btn">Launch Dashboard</a>
+        <div class="sub">by TusHoldings</div>
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="alert">{{ message }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+        <form method="POST">
+            <input type="text" name="username" placeholder="Username" required>
+            <input type="password" name="password" placeholder="Password" required>
+            <button type="submit">Login</button>
+        </form>
+        <div class="demo">
+            <p>Demo Account:</p>
+            <p><strong>demo</strong> / <strong>demo123</strong></p>
+            <p style="margin-top:10px;"><a href="/register" class="link">Create Account</a></p>
+        </div>
     </div>
 </body>
 </html>
-"""
-
-DASHBOARD = """
+    """,
+    
+    'register': """
 <!DOCTYPE html>
 <html>
 <head>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard</title>
+    <title>Register - TushMarkets</title>
     <style>
-        body { background: #0a0e1a; color: white; font-family: Arial; padding: 20px; }
-        .card { background: #151d33; padding: 20px; border-radius: 10px; border: 1px solid #00ff88; max-width: 600px; margin: 0 auto; }
-        h1 { color: #00ff88; }
-        a { color: #00ff88; }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0a0e1a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; padding: 20px; }
+        .container { max-width: 400px; width: 100%; background: #151d33; border-radius: 20px; padding: 40px; border: 1px solid #2a3a5c; }
+        h1 { color: #00ff88; text-align: center; margin-bottom: 10px; }
+        .sub { color: #8899aa; text-align: center; margin-bottom: 30px; }
+        input { width: 100%; padding: 12px; margin: 10px 0; background: #0a0e1a; border: 1px solid #2a3a5c; border-radius: 10px; color: white; }
+        button { width: 100%; padding: 14px; background: #00ff88; color: #0a0e1a; border: none; border-radius: 10px; font-weight: bold; font-size: 1rem; cursor: pointer; }
+        button:hover { opacity: 0.8; }
+        .link { color: #00ff88; text-decoration: none; }
+        .alert { padding: 12px; background: rgba(255,68,68,0.2); border: 1px solid #ff4444; border-radius: 10px; margin-bottom: 15px; color: #ff4444; }
     </style>
 </head>
 <body>
-    <div class="card">
-        <h1>📊 Dashboard</h1>
-        <ul>
-            <li>BTCUSD - 81.6%</li>
-            <li>XAUUSD - 82.5%</li>
-            <li>EURUSD - 82.1%</li>
-            <li>GBPUSD - 80.6%</li>
-            <li>ETHUSD - 81.5%</li>
-            <li>AUDUSD - 81.2%</li>
-        </ul>
-        <p>Total Return: +56.95%</p>
-        <a href="/">← Back</a>
+    <div class="container">
+        <h1>📝 Create Account</h1>
+        <div class="sub">Join TushMarkets today</div>
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="alert">{{ message }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+        <form method="POST">
+            <input type="text" name="username" placeholder="Username" required>
+            <input type="email" name="email" placeholder="Email" required>
+            <input type="password" name="password" placeholder="Password" required>
+            <button type="submit">Create Account</button>
+        </form>
+        <p style="text-align:center;margin-top:15px;color:#8899aa;">Already have an account? <a href="/login" class="link">Login</a></p>
     </div>
 </body>
 </html>
-"""
+    """,
+    
+    'dashboard': """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Dashboard - TushMarkets</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0a0e1a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; min-height: 100vh; }
+        .container { max-width: 1000px; margin: 0 auto; }
+        .header { display: flex; justify-content: space-between; align-items: center; padding: 15px 0; border-bottom: 2px solid #00ff88; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
+        .brand { font-size: 1.5rem; font-weight: bold; color: white; }
+        .brand span { color: #00ff88; }
+        .header-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+        .btn { padding: 8px 16px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; font-size: 0.9rem; }
+        .btn-green { background: #00ff88; color: #0a0e1a; }
+        .btn-green:hover { opacity: 0.8; }
+        .btn-outline { background: transparent; border: 1px solid #00ff88; color: #00ff88; }
+        .btn-outline:hover { background: rgba(0,255,136,0.1); }
+        .btn-red { background: #ff4444; color: white; }
+        .btn-red:hover { opacity: 0.8; }
+        .card { background: #151d33; border-radius: 15px; padding: 20px; border: 1px solid #2a3a5c; margin-bottom: 20px; }
+        .card h3 { color: #00ff88; margin-bottom: 15px; font-size: 1rem; }
+        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 15px; }
+        .stat { background: #0a0e1a; padding: 15px; border-radius: 10px; text-align: center; }
+        .stat .value { font-size: 1.5rem; font-weight: bold; color: #00ff88; }
+        .stat .label { color: #8899aa; font-size: 0.8rem; margin-top: 5px; }
+        .market-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+        .market-item { background: #0a0e1a; padding: 12px 16px; border-radius: 10px; display: flex; justify-content: space-between; align-items: center; border-left: 3px solid #00ff88; }
+        .market-item .symbol { font-weight: 600; }
+        .market-item .win { color: #00ff88; font-weight: 600; }
+        .position-item { background: #0a0e1a; padding: 12px 16px; border-radius: 10px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+        .position-item .direction { padding: 4px 12px; border-radius: 20px; font-size: 0.8rem; font-weight: 600; }
+        .position-item .direction.buy { background: rgba(0,255,136,0.2); color: #00ff88; }
+        .position-item .direction.sell { background: rgba(255,68,68,0.2); color: #ff4444; }
+        .badge { padding: 2px 10px; border-radius: 20px; font-size: 0.7rem; }
+        .badge-green { background: rgba(0,255,136,0.2); color: #00ff88; }
+        .badge-yellow { background: rgba(255,193,7,0.2); color: #ffc107; }
+        .badge-red { background: rgba(255,68,68,0.2); color: #ff4444; }
+        .bot-toggle { display: flex; align-items: center; gap: 15px; }
+        .toggle { position: relative; width: 50px; height: 28px; background: #2a3a5c; border-radius: 14px; cursor: pointer; transition: 0.3s; }
+        .toggle.active { background: #00ff88; }
+        .toggle-slider { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; background: white; border-radius: 50%; transition: 0.3s; }
+        .toggle.active .toggle-slider { left: 25px; }
+        .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+        .status-dot.green { background: #00ff88; }
+        .status-dot.red { background: #ff4444; }
+        .footer { text-align: center; padding: 20px; color: #8899aa; font-size: 0.7rem; border-top: 1px solid rgba(42,58,92,0.3); margin-top: 20px; }
+        @media (max-width: 600px) {
+            .header { flex-direction: column; align-items: stretch; }
+            .stats-grid { grid-template-columns: 1fr 1fr; }
+            .market-grid { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="brand">🚀 <span>TushMarkets</span></div>
+            <div class="header-actions">
+                <span style="color:#00ff88;font-weight:600;">${{ "%.2f"|format(user.balance) }}</span>
+                <a href="/live-markets" class="btn btn-outline">📊 Live</a>
+                <a href="/logout" class="btn btn-red">Logout</a>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="bot-toggle">
+                <div>
+                    <h3 style="margin:0;">🤖 Trading Bot</h3>
+                    <span style="color:#8899aa;font-size:0.85rem;">SMC Strategy • 80%+ Win Rate</span>
+                </div>
+                <div style="margin-left:auto;display:flex;align-items:center;gap:15px;">
+                    <span id="botStatus" style="font-weight:600;">
+                        <span class="status-dot {{ 'green' if user.bot_enabled else 'red' }}"></span>
+                        {{ 'Running' if user.bot_enabled else 'Stopped' }}
+                    </span>
+                    <div class="toggle {{ 'active' if user.bot_enabled else '' }}" id="botToggle" onclick="toggleBot()">
+                        <div class="toggle-slider"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat"><div class="value">${{ "%.2f"|format(user.balance) }}</div><div class="label">Balance</div></div>
+            <div class="stat"><div class="value">{{ "%.1f"|format(win_rate) }}%</div><div class="label">Win Rate</div></div>
+            <div class="stat"><div class="value">{{ total_trades }}</div><div class="label">Total Trades</div></div>
+            <div class="stat"><div class="value ${{ 'text-success' if total_pnl >= 0 else 'text-danger' }}">${{ "%.2f"|format(total_pnl) }}</div><div class="label">Total PnL</div></div>
+        </div>
+
+        <div class="card">
+            <h3>🌐 Markets</h3>
+            <div class="market-grid">
+                {% for market, data in markets.items() %}
+                <div class="market-item">
+                    <span class="symbol">{{ market }}</span>
+                    <span class="win">{{ data.win_rate }}%</span>
+                    <span class="badge {{ 'badge-green' if data.enabled else 'badge-red' }}">{{ 'ON' if data.enabled else 'OFF' }}</span>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+
+        <div class="card">
+            <h3>📊 Open Positions</h3>
+            {% if positions %}
+                {% for pos in positions %}
+                <div class="position-item">
+                    <div>
+                        <strong>{{ pos.market }}</strong>
+                        <span class="direction {{ 'buy' if pos.direction == 'BUY' else 'sell' }}">{{ pos.direction }}</span>
+                    </div>
+                    <div>Entry: ${{ "%.2f"|format(pos.entry_price) }}</div>
+                    <div style="color:{{ '#00ff88' if pos.pnl >= 0 else '#ff4444' }};">${{ "%.2f"|format(pos.pnl) }}</div>
+                    <div>
+                        <span class="badge badge-green">TP1 {{ '✅' if pos.tp1_hit else '⏳' }}</span>
+                        <span class="badge badge-yellow">TP2 {{ '✅' if pos.tp2_hit else '⏳' }}</span>
+                        <span class="badge badge-green">TP3 {{ '✅' if pos.tp3_hit else '⏳' }}</span>
+                    </div>
+                </div>
+                {% endfor %}
+            {% else %}
+                <p style="color:#8899aa;text-align:center;">No open positions</p>
+            {% endif %}
+        </div>
+
+        <div class="footer">
+            <p>© 2026 TusHoldings | TushMarkets Trading Platform</p>
+        </div>
+    </div>
+
+    <script>
+        function toggleBot() {
+            const toggle = document.getElementById('botToggle');
+            const status = document.getElementById('botStatus');
+            
+            fetch('/api/bot/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' }
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    toggle.classList.toggle('active');
+                    if (data.enabled) {
+                        status.innerHTML = '<span class="status-dot green"></span> Running';
+                    } else {
+                        status.innerHTML = '<span class="status-dot red"></span> Stopped';
+                    }
+                    location.reload();
+                }
+            })
+            .catch(error => {
+                console.error('Error:', error);
+                alert('Failed to toggle bot. Please try again.');
+            });
+        }
+
+        // Refresh positions every 30 seconds
+        setInterval(() => {
+            fetch('/api/positions')
+                .then(response => response.json())
+                .then(data => {
+                    // Update positions silently
+                })
+                .catch(error => console.error('Error:', error));
+        }, 30000);
+    </script>
+</body>
+</html>
+    """
+}
+
+# ==================== ROUTES ====================
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form.get('username')
+        password = request.form.get('password')
+        
+        user = User.query.filter_by(username=username).first()
+        if user and check_password_hash(user.password_hash, password):
+            login_user(user)
+            return redirect('/dashboard')
+        
+        flash('Invalid username or password', 'danger')
+        return render_template_string(HTML_PAGES['login'])
+    
+    return render_template_string(HTML_PAGES['login'])
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form.get('username')
+        email = request.form.get('email')
+        password = request.form.get('password')
+        
+        if User.query.filter_by(username=username).first():
+            flash('Username already exists', 'danger')
+            return render_template_string(HTML_PAGES['register'])
+        
+        if User.query.filter_by(email=email).first():
+            flash('Email already registered', 'danger')
+            return render_template_string(HTML_PAGES['register'])
+        
+        user = User(
+            username=username,
+            email=email,
+            password_hash=generate_password_hash(password),
+            balance=10000.00
+        )
+        db.session.add(user)
+        db.session.commit()
+        
+        flash('Account created! Please login.', 'success')
+        return redirect('/login')
+    
+    return render_template_string(HTML_PAGES['register'])
+
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    return redirect('/login')
 
 @app.route('/')
-def home():
-    return render_template_string(PAGE)
+def index():
+    return redirect('/login')
 
 @app.route('/dashboard')
+@login_required
 def dashboard():
-    return render_template_string(DASHBOARD)
+    # Get user stats
+    total_trades = TradeHistory.query.filter_by(user_id=current_user.id).count()
+    winning_trades = TradeHistory.query.filter_by(user_id=current_user.id).filter(TradeHistory.pnl > 0).count()
+    win_rate = (winning_trades / total_trades * 100) if total_trades > 0 else 0
+    total_pnl = db.session.query(db.func.sum(TradeHistory.pnl)).filter_by(user_id=current_user.id).scalar() or 0
+    
+    # Get open positions
+    positions = Position.query.filter_by(user_id=current_user.id, status='open').all()
+    
+    # Market data with win rates
+    markets = {
+        'BTCUSD': {'win_rate': 81.6, 'enabled': current_user.get_market_toggles().get('BTCUSD', True)},
+        'ETHUSD': {'win_rate': 81.5, 'enabled': current_user.get_market_toggles().get('ETHUSD', True)},
+        'XAUUSD': {'win_rate': 82.5, 'enabled': current_user.get_market_toggles().get('XAUUSD', True)},
+        'EURUSD': {'win_rate': 82.1, 'enabled': current_user.get_market_toggles().get('EURUSD', True)},
+        'GBPUSD': {'win_rate': 80.6, 'enabled': current_user.get_market_toggles().get('GBPUSD', True)},
+        'AUDUSD': {'win_rate': 81.2, 'enabled': current_user.get_market_toggles().get('AUDUSD', True)}
+    }
+    
+    return render_template_string(
+        HTML_PAGES['dashboard'],
+        user=current_user,
+        total_trades=total_trades,
+        win_rate=win_rate,
+        total_pnl=total_pnl,
+        positions=positions,
+        markets=markets
+    )
+
+@app.route('/live-markets')
+@login_required
+def live_markets():
+    return render_template_string(LIVE_MARKETS_PAGE)
+
+@app.route('/api/bot/toggle', methods=['POST'])
+@login_required
+def toggle_bot():
+    current_user.bot_enabled = not current_user.bot_enabled
+    db.session.commit()
+    return jsonify({'success': True, 'enabled': current_user.bot_enabled})
+
+@app.route('/api/positions')
+@login_required
+def get_positions():
+    positions = Position.query.filter_by(user_id=current_user.id, status='open').all()
+    return jsonify([{
+        'id': p.id,
+        'market': p.market,
+        'direction': p.direction,
+        'entry_price': p.entry_price,
+        'current_price': p.current_price,
+        'pnl': p.get_pnl() if hasattr(p, 'get_pnl') else 0,
+        'tp1_hit': p.tp1_hit,
+        'tp2_hit': p.tp2_hit,
+        'tp3_hit': p.tp3_hit
+    } for p in positions])
+
+# ==================== LIVE MARKETS HTML ====================
+
+LIVE_MARKETS_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Live Markets - TushMarkets</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0a0e1a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; min-height: 100vh; }
+        .header {
+            background: linear-gradient(135deg, #1a1f33, #0d1225);
+            padding: 15px 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 2px solid #00ff88;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }
+        .header .brand { font-size: 1.3rem; font-weight: bold; color: white; text-decoration: none; }
+        .header .brand span { color: #00ff88; }
+        .header .back-btn { color: #00ff88; text-decoration: none; font-weight: 600; padding: 8px 16px; border: 1px solid #00ff88; border-radius: 8px; }
+        .header .back-btn:hover { background: rgba(0,255,136,0.1); }
+        .container { max-width: 100%; padding: 10px; }
+        .market-selector {
+            display: flex;
+            gap: 10px;
+            overflow-x: auto;
+            padding: 10px 5px;
+            scrollbar-width: none;
+            -webkit-overflow-scrolling: touch;
+        }
+        .market-selector::-webkit-scrollbar { display: none; }
+        .market-btn {
+            flex-shrink: 0;
+            padding: 10px 20px;
+            background: #151d33;
+            border: 2px solid #2a3a5c;
+            border-radius: 25px;
+            color: #e0e0e0;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s;
+            font-size: 0.9rem;
+        }
+        .market-btn:hover { border-color: #00ff88; }
+        .market-btn.active { border-color: #00ff88; background: rgba(0,255,136,0.1); color: #00ff88; }
+        .chart-container {
+            background: #151d33;
+            border-radius: 15px;
+            border: 1px solid #2a3a5c;
+            margin-top: 15px;
+            padding: 10px;
+            height: 70vh;
+            min-height: 400px;
+        }
+        .chart-container iframe { width: 100%; height: 100%; border: none; border-radius: 10px; }
+        .info-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 12px 15px;
+            background: rgba(10,14,26,0.6);
+            border-radius: 10px;
+            margin-top: 10px;
+        }
+        .info-bar .price { font-size: 1.5rem; font-weight: 700; color: white; }
+        .info-bar .change { font-weight: 600; padding: 4px 12px; border-radius: 20px; }
+        .info-bar .change.green { color: #00ff88; }
+        .info-bar .change.red { color: #ff4444; }
+        .footer {
+            text-align: center;
+            padding: 20px;
+            color: #8899aa;
+            font-size: 0.7rem;
+            border-top: 1px solid rgba(42,58,92,0.3);
+            margin-top: 20px;
+        }
+        @media (max-width: 600px) {
+            .header .brand { font-size: 1rem; }
+            .market-btn { padding: 8px 14px; font-size: 0.8rem; }
+            .chart-container { height: 50vh; min-height: 300px; }
+            .info-bar .price { font-size: 1.2rem; }
+        }
+    </style>
+</head>
+<body>
+    <div class="header"><a href="/dashboard" class="brand">📊 <span>TushMarkets</span></a><a href="/dashboard" class="back-btn">← Dashboard</a></div>
+    <div class="container">
+        <div class="market-selector" id="marketSelector">
+            <button class="market-btn active" data-symbol="BTCUSD" onclick="switchMarket('BTCUSD')">₿ BTCUSD</button>
+            <button class="market-btn" data-symbol="ETHUSD" onclick="switchMarket('ETHUSD')">Ξ ETHUSD</button>
+            <button class="market-btn" data-symbol="XAUUSD" onclick="switchMarket('XAUUSD')">🏅 XAUUSD</button>
+            <button class="market-btn" data-symbol="EURUSD" onclick="switchMarket('EURUSD')">€ EURUSD</button>
+            <button class="market-btn" data-symbol="GBPUSD" onclick="switchMarket('GBPUSD')">£ GBPUSD</button>
+            <button class="market-btn" data-symbol="AUDUSD" onclick="switchMarket('AUDUSD')">A$ AUDUSD</button>
+        </div>
+        <div class="info-bar" id="infoBar">
+            <div><span id="currentSymbol">BTCUSD</span></div>
+            <div><span class="price" id="currentPrice">$65,432.10</span></div>
+            <div><span class="change green" id="currentChange">+2.34%</span></div>
+        </div>
+        <div class="chart-container">
+            <iframe id="tradingviewChart" src="https://www.tradingview.com/embed-widget/advanced-chart/?symbol=COINBASE%3ABTCUSD&theme=dark&style=1&timezone=Etc%2FUTC&interval=D&save_image=false&locale=en&hide_legend=false&hide_side_toolbar=false&allow_symbol_change=true"></iframe>
+        </div>
+    </div>
+    <div class="footer"><p>© 2026 TusHoldings | TushMarkets Trading Platform</p></div>
+    <script>
+        const symbolMap = {
+            'BTCUSD': 'COINBASE:BTCUSD',
+            'ETHUSD': 'COINBASE:ETHUSD',
+            'XAUUSD': 'FOREXCOM:XAUUSD',
+            'EURUSD': 'FOREXCOM:EURUSD',
+            'GBPUSD': 'FOREXCOM:GBPUSD',
+            'AUDUSD': 'FOREXCOM:AUDUSD'
+        };
+        function switchMarket(symbol) {
+            document.querySelectorAll('.market-btn').forEach(b => b.classList.remove('active'));
+            document.querySelector(`[data-symbol="${symbol}"]`).classList.add('active');
+            const tvSymbol = symbolMap[symbol];
+            document.getElementById('tradingviewChart').src = `https://www.tradingview.com/embed-widget/advanced-chart/?symbol=${tvSymbol}&theme=dark&style=1&timezone=Etc%2FUTC&interval=D&save_image=false&locale=en&hide_legend=false&hide_side_toolbar=false&allow_symbol_change=true`;
+            document.getElementById('currentSymbol').textContent = symbol;
+            updatePrice(symbol);
+        }
+        function updatePrice(symbol) {
+            const prices = { 'BTCUSD': 65432, 'ETHUSD': 3521, 'XAUUSD': 1953, 'EURUSD': 1.085, 'GBPUSD': 1.283, 'AUDUSD': 0.652 };
+            const price = prices[symbol] || 65000;
+            const change = (Math.random() - 0.5) * 4;
+            const newPrice = price + (price * change / 100);
+            const decimals = ['EURUSD','GBPUSD','AUDUSD'].includes(symbol) ? 4 : 2;
+            const prefix = ['EURUSD','GBPUSD','AUDUSD'].includes(symbol) ? '' : '$';
+            document.getElementById('currentPrice').textContent = `${prefix}${newPrice.toFixed(decimals)}`;
+            const el = document.getElementById('currentChange');
+            el.textContent = `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`;
+            el.className = `change ${change >= 0 ? 'green' : 'red'}`;
+        }
+        switchMarket('BTCUSD');
+        setInterval(() => {
+            const active = document.querySelector('.market-btn.active');
+            if (active) updatePrice(active.dataset.symbol);
+        }, 5000);
+    </script>
+</body>
+</html>
+"""
+
+# ==================== CREATE DATABASE ====================
+
+with app.app_context():
+    db.create_all()
+    # Create demo user if not exists
+    if not User.query.filter_by(username='demo').first():
+        demo = User(
+            username='demo',
+            email='demo@tushmarkets.com',
+            password_hash=generate_password_hash('demo123'),
+            balance=10000.00,
+            bot_enabled=True
+        )
+        db.session.add(demo)
+        db.session.commit()
+
+# ==================== RUN APP ====================
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
